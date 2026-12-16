@@ -1,0 +1,11 @@
+.cache/
+__pycache__/
+data/
+.env*
+*.db*
+*.sqlite*
+*.zip
+*.csv
+*.jsonl
+*.log
+.venv/
