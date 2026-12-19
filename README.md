@@ -25,12 +25,38 @@ $env:DESTILA_MODEL = 'gemma4'
 python evaluate.py --live
 ```
 
-Each live evaluation may make many API calls. The private sibling folder 03_evals supplies questions.tsv. Set --folder PATH if it lives elsewhere. python evaluate.py runs the offline version. --baseline on ask.py retrieves plain text without traversal. Each CLI result includes answer, sources, tool_calls, seconds, tokens and mode. Timing includes automatic initialization if needed. The list of tool names records invocations. Token totals use server counts. Model transport failures produce JSON with error and nonzero status. No live model accuracy is claimed.
+Each live evaluation may make many API calls. The private sibling folder 03_evals supplies questions.tsv. Set --folder PATH if it lives elsewhere. python evaluate.py runs the offline version. --baseline on ask.py retrieves plain text without traversal. Each CLI result includes answer, sources, tool_calls, seconds, tokens and mode. Timing includes automatic initialization if needed. The list of tool names records invocations. Token totals use server counts. Model transport failures produce JSON with error and nonzero status. The completed controlled Groq evaluation is documented in the private evaluation folder. It yielded 40/45 correct graph and 20/45 correct baseline answers by AI-assisted semantic review. The exact Ollama models have not been tested live.
+
+### OpenRouter free models
+
+Set OPENROUTER_API_KEY locally, then choose the provider and a free model.
+
+```powershell
+$env:DESTILA_PROVIDER = 'openrouter'
+$env:DESTILA_MODEL = 'openrouter/free'
+python ask.py "How many POs approved in November received nothing?"
+python evaluate.py --live --offset 0 --limit 10 --interval 7
+```
+
+For a controlled comparison use the same specific available model ID ending in :free on both methods. The free router can select different models for different requests. The adapter rejects paid model IDs, requests JSON output and opts out of provider data collection. Check the available free models and current request limits at https://openrouter.ai/collections/free-models. Run evaluations in batches using --offset, --limit and --method graph or text; separate CSVs preserve the selected batches. Ollama remains available with DESTILA_PROVIDER=ollama.
+
+### Groq
+
+Set GROQ_API_KEY locally and configure a chat model available on your Groq account.
+
+```powershell
+$env:DESTILA_PROVIDER = 'groq'
+$env:DESTILA_MODEL = 'openai/gpt-oss-20b'
+python ask.py "Who buys PO-5054?"
+python evaluate.py --live --offset 0 --limit 10 --interval 7
+```
+
+The Groq adapter requests JSON output from the OpenAI-compatible endpoint. Use the same model for both evaluation methods. Check the account's request and token limits at https://console.groq.com/docs/rate-limits before running all questions. Resume an interrupted run with the same arguments and --resume. Error rows are retained and only successful cases are skipped. No API key should be included in the repository.
 
 ## Updating data
 Run python ingest.py "path/to/incoming" to add text, Markdown, RST, PDFs or CSVs with the original headers. Use unique folder names and stable filenames. Unchanged content hashes are skipped. Changed files replace their own observations in a transaction. Run python ingest.py to rescan the base pack. Removed files are not automatically purged. For a fully clean build set DESTILA_DB to an unused path. Default caches are under .cache keyed by absolute data path.
 
-CSV inputs are append-oriented. Keep IDs stable. Identical lines with IDs collapse and are logged in duplicates. Production actuals have no event ID so identical build events remain separate. Conflicting versions of an ID can produce multiple join paths. Reconcile before aggregating revisions. If deleting a formerly duplicated row from one of several source files, rebuild from the complete current input set. New columns and OCR are outside scope.
+CSV inputs are append-oriented. Keep IDs stable. Identical lines with IDs collapse and are logged in duplicates. Production actuals have no event ID so identical build events remain separate. Incoming CSVs must match an existing schema and numeric fields must be finite and nonnegative. Divergent values for the same business identity are quarantined in record_conflicts and indexed for evidence search. The first accepted observation is used provisionally until reconciliation, preventing duplicated joins. Responses warn when unresolved observations exist. If replacing or deleting a canonical row that also occurs in another source, rebuild from the complete current input set. New columns and OCR are outside scope.
 
 ## Why SQLite
 The factory has a few tens of thousands of observations. Indexed joins, a typed property graph, FTS5 and transactional updates fit one embedded database. This avoids starting a service for every evaluator process. See ONTOLOGY.md for keys, scope and risk assumptions. CREDITS.md identifies the reference works. Original content stays in the private pack.

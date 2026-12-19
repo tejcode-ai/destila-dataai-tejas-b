@@ -7,6 +7,9 @@ from ingest import TABLES
 TODAY='2026-12-15'
 
 def period(q):
+    explicit=re.findall(r'\b20\d\d-\d\d-\d\d\b',q)
+    if explicit:
+        return min(explicit),max(explicit)
     months=[n for n in range(1,13) if re.search(r'\b'+calendar.month_abbr[n].lower()+r'[a-z]*\b',q)]
     if not months: return '0001-01-01',TODAY
     dates=sorted((2027 if m==1 else 2026,m) for m in months)
@@ -78,6 +81,25 @@ class Evidence:
         self.mentions(code)
         for r in self.query('select * from conflicts where po_id=?',(code,)):
             self.add('Conflict '+code+': ERP received 0, stores reports arrival. Verify GRN before release.',r['evidence'])
+        if self.query("select 1 from sqlite_master where name='record_conflicts'").fetchone():
+            for r in self.query("select * from record_conflicts where identity=? or instr(body,?)>0",(code,code)):
+                self.add('Unresolved ERP record conflict. Indexed record takes precedence pending reconciliation. Disputed record: '+r['body'],r['original_src']+'|'+r['src'])
+
+    def order_progress(self,so,q):
+        """Compare ordered, scheduled and completed quantities without multiplying rows."""
+        self.calls.append('order_progress')
+        start,end=period(q)
+        ordered=self.query("select sum(qty),group_concat(src,'|') from sales_order_lines where so_id=?",(so,)).fetchone()
+        complete=self.query("select sum(built_qty),group_concat(src,'|') from production_actuals where so_id=?",(so,)).fetchone()
+        if ordered[0] is not None:
+            self.add(f'{so}: {ordered[0]} ordered units across all finished goods; total built {complete[0] or 0}; remaining net quantity {max(0,ordered[0]-(complete[0] or 0))}',ordered[1]+'|'+(complete[1] or 'tables/production_actuals.csv:1'))
+        for line in self.query("select l.*,p.name,p.src product_src from sales_order_lines l join products p on p.product_code=l.fg_code where so_id=?",(so,)):
+            args=(so,line['fg_code'],start,end)
+            planned=self.query("select sum(planned_qty),group_concat(src,'|') from production_plan where so_id=? and fg_code=? and build_date between ? and ? and plan_status='final'",args).fetchone()
+            actual=self.query("select sum(built_qty),group_concat(src,'|') from production_actuals where so_id=? and fg_code=? and build_date between ? and ?",args).fetchone()
+            total=self.query("select sum(built_qty),group_concat(src,'|') from production_actuals where so_id=? and fg_code=?",(so,line['fg_code'])).fetchone()
+            refs=[line['src'],line['product_src'],planned[1] or 'tables/production_plan.csv:1',actual[1] or 'tables/production_actuals.csv:1',total[1] or 'tables/production_actuals.csv:1']
+            self.add(f"{so} {line['name']}: ordered {line['qty']}; final planned {planned[0] or 0}; built {actual[0] or 0} between {start} and {end}; total built {total[0] or 0}; remaining ordered units {max(0,line['qty']-(total[0] or 0))}",'|'.join(refs))
 
     def purchasing(self,q):
         a,b=period(q)
@@ -118,11 +140,23 @@ class Evidence:
             mid=statistics.median(ds)
             high=ds[math.ceil(.9*n)-1]
             scores.append((high-mid,name,f'{name}: median {mid} days, P90 {high}, spread {high-mid}, mean {statistics.mean(ds):.2f}, {n} deliveries ({a} to {b})','|'.join(r[2] for r in rows)))
-        matches=[s for s in scores if s[1].lower().split()[0] in q.split()]
-        for spread,name,body,refs in sorted(matches or scores,reverse=True):
-            if not matches and spread<max(s[0] for s in scores): break
-            self.add(body,refs)
-        if re.search('book|suggest|recommend|advice',q): self.concepts('safety stock lead time')
+        matches=[s for s in scores if re.search(r'\b'+re.escape(s[1].lower().split()[0])+r'\b',q)]
+        # Rank by the requested statistic, with ties retained.
+        def ranking(score):
+            spread,name,body,refs=score
+            if re.search('variable|variability|spread|minus median',q): return spread
+            metric='P90' if 'p90' in q else 'mean' if re.search('average|mean',q) else 'median'
+            return float(re.search(metric+r' ([\d.]+)',body)[1])
+        candidates=matches or scores
+        if candidates:
+            reverse=not bool(re.search('lowest|shortest|fastest|least variable|minimum lead',q))
+            ordered=sorted(candidates,key=ranking,reverse=reverse)
+            for score in ordered:
+                if not matches and ranking(score)!=ranking(ordered[0]): break
+                self.add(score[2],score[3])
+        else:
+            self.add("I don't know. No eligible deliveries in the requested window.",'tables/receipts.csv:1')
+        if re.search('book|suggest|recommend|advice|what.*do',q): self.concepts('safety stock lead time')
 
     def concepts(self,q):
         if 'lead time' in q and not re.search('odoo|taylor',q):
@@ -147,6 +181,7 @@ class Evidence:
             join products f on f.product_code=p.fg_code join products m on m.product_code=b.rm_code
             where p.plan_status=? and p.build_date>=? and (?='' or p.so_id=?)
             order by p.build_date,p.plan_line_id"""
+        target=extract_date(q)
         stock={(r['so_id'],r['rm_code']):r for r in self.query('select * from inventory_snapshots where snapshot_date=?',(TODAY,))}
         supply=defaultdict(list)
         for r in self.query('select * from supply where outstanding>0'):
@@ -159,9 +194,12 @@ class Evidence:
             usable=st['qty_usable'] if st else 0
             demand[key]+=r['planned_qty']*r['qty_per_fg']
             shortage=demand[key]-usable
+            if target and r['build_date']!=target: continue
             if shortage<=0 and r['bom_status']=='approved' and 'stock' not in q: continue
             if any(term in q and term not in r['product'].lower() for term in ('induction','chimney','hob','2100w','2000w','60cm','75cm','90cm')): continue
             if 'glass' in q and 'glass' not in r['part'].lower(): continue
+            free=stock.get(('',r['rm_code']))
+            free_qty=free['qty_usable'] if free else 0
             for po in supply[key] or [None]:
                 if not po and draft and r['bom_status']=='approved': continue
                 if 'import' in q and (not po or po['lane']!='Import'): continue
@@ -170,11 +208,14 @@ class Evidence:
                 info=f"{r['part']} ({key[1]}) | {pid} | {owner}"
                 if po: info+=f" | {po['supplier']} {po['lane']} {po['status']} outstanding {po['outstanding']} promised {po['promised_date']}"
                 if not draft: info+=f" | {r['product']} ordered {r['ordered']} | {usable} allocated usable on {TODAY} | BOM {r['bom_status']}"
+                if not draft and free_qty:
+                    info+=f" | shared free stock {free_qty} (requires allocation; exposure assumes no transfer)"
                 entry=groups[info]
                 units=min(r['planned_qty'],max(0,math.ceil(shortage/r['qty_per_fg'])))
                 entry[0]+=round(units*r['unit_price'],2)
                 entry[1].append(r['build_date'])
                 entry[2].extend([r['refs'],st['src'] if st else f'tables/inventory_snapshots.csv ({TODAY} {key}, absent)',po['src'] if po else 'tables/purchase_order_lines.csv (no open match)'])
+                if free: entry[2].append(free['src'])
         best=max((v[0] for k,v in groups.items() if 'no open PO' not in k),default=0)
         for info,(amount,dates,refs) in sorted(groups.items(),key=lambda item:-item[1][0]):
             if draft and (('no open PO' in info and best>0) or amount<best-.001): continue
@@ -200,6 +241,22 @@ class Evidence:
             sql="select count(*),group_concat(src,'|') from production_plan where build_date=?"
             args=(extract_date(q),)
             label=f'plan lines on {args[0]}'
+        elif re.search(r'\b(built|manufactured|produced)\b',q) and re.search('units|quantity|how many|total',q):
+            sql="select sum(built_qty),group_concat(src,'|') from production_actuals where build_date between ? and ?"
+            args=(start,end)
+            label=f'units actually built between {start} and {end}'
+        elif 'quality' in q and re.search('pass|accepted',q) and re.search('units|quantity|how many|total',q):
+            sql="select sum(qty_passed),group_concat(src,'|') from quality_checks where date(checked_at) between ? and ?"
+            args=(start,end)
+            label=f'units passed inspection between {start} and {end}'
+        elif re.search('how many|count|number of',q) and re.search(r'\b(import|domestic)\s+(suppliers|vendors)\b',q):
+            args=('Import' if 'import' in q else 'Domestic',)
+            sql="select count(*),group_concat(src,'|') from vendors where lane=?"
+            label=f'{args[0]} suppliers'
+        elif re.search('how many|count|number of',q) and re.search(r'\b(draft|unapproved)\b',q) and re.search(r'\bpos\b|purchase orders',q) and not re.search('open|outstanding|older|received',q):
+            sql="select count(*),group_concat(src,'|') from purchase_orders where approved_at='' and date(created_at) between ? and ?"
+            args=(start,end)
+            label=f'unapproved purchase orders between {start} and {end}'
         elif re.search('missing|without|blank',q) and 'gate' in q and 'receipt' in q:
             sql="select count(*),group_concat(src,'|') from receipts where gate_date=''"
             label='receipts without a gate date'
@@ -233,17 +290,40 @@ class Evidence:
             self.search(q,'message',1)
             self.items.insert(0,("I don't know. No supplier production capacity is recorded in the ERP schema.",['tables/vendors.csv:1']))
         elif ids:
-            for code in ids[:6]: self.lookup(code)
+            message_intent=bool(re.search(r'\b(dispatch|shipment|eta|etd|chat|supplier mention|delayed|delay|holding up)\b',q))
+            for code in ids[:6]:
+                if message_intent:
+                    before=len(self.items)
+                    self.calls.append('trace_messages')
+                    self.mentions(code)
+                    if len(self.items)>before: continue
+                self.lookup(code)
         elif not so and self.summary(q): pass
         elif so:
             self.lookup(so[0])
+            if re.search('built|produced|actual|progress|remaining|completed|scheduled|planned|how many',q):
+                self.order_progress(so[0],q)
             if re.search('build|part|stock|block|wait|material|delay|import|short',q): self.risks(q,so[0])
         elif 'value' in q and re.search('jan|draft',q): self.risks(q,'')
-        elif 'lead time' in q and re.search('median|variable|p90|average|spread|mean',q): self.lead(q)
-        elif re.search(r'\bpos\b|purchase orders',q) and re.search('nothing|partial|no receipt|leave|open|unapproved|zero|not received',q): self.purchasing(q)
+        elif 'lead time' in q and re.search('median|variable|variability|p90|average|spread|mean|longest|shortest|highest|lowest',q): self.lead(q)
+        elif re.search(r'\bpos\b|purchase orders',q) and re.search('nothing|partial|no receipt|leave|open|unapproved|zero|not received|draft|outstanding',q): self.purchasing(q)
         elif re.search('price revision|meeting|review|leave|rejection report|price increase|line operators|email|chat',q): self.search(q,'message',3)
         elif re.search('book|walden|odoo|taylor|lead time|safety stock|what is|define',q): self.concepts(q)
-        else: self.search(q,'message',3)
+        else: self.search(q,limit=6)
 
     def pack(self):
-        return '\n'.join(f'[{i}] {body}' for i,(body,_) in enumerate(self.items,1))[:15000]
+        return self.pack_numbered()[0]
+
+    def pack_numbered(self,limit=15000,prioritize_from=None):
+        """Keep complete evidence items and their exact visible citation IDs."""
+        selected=[]
+        remaining=limit
+        numbered=list(enumerate(self.items,1))
+        if prioritize_from is not None:
+            numbered=numbered[prioritize_from:]+numbered[:prioritize_from]
+        for i,(body,_) in numbered:
+            line=f'[{i}] {body}'
+            if len(line)+1<=remaining:
+                selected.append((i,line))
+                remaining-=len(line)+1
+        return '\n'.join(line for _,line in sorted(selected)),{i for i,_ in selected}
