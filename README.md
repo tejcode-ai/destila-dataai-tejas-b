@@ -64,8 +64,12 @@ The factory has a few tens of thousands of observations. Indexed joins, a typed 
 ## How the tools work
 1. The router loads evidence for common record, planning, message, portfolio, reference and statistics questions.
 2. The small model gets numbered evidence plus schema. JSON requests can trace an ID, search evidence or run a limited read-only SELECT. The authorizer restricts tables and functions. The query budget limits rows, time and length. The final answer can cite only numbered items. Up to four chat calls are allowed.
-3. The text baseline uses the same endpoint, question and answer instructions with ten BM25-ranked passages and no graph tools. SQLite indexes the original rows as searchable text too.
+3. The text baseline uses the same endpoint and answer instructions, with an initial set of up to ten BM25-ranked passages. Exact business identifiers are searched directly, and a single bounded lexical expansion retrieves up to two raw passages for each of up to eight identifiers found in the initial text. It has no graph tools or SQL execution. The original rows are indexed as searchable text.
 4. Sources from cited items expand to file and CSV record number including header, one-based PDF page, or line range. Absence checks describe the table filter. A reference maps to evidence but does not prove an answer follows from it. Review model output before making commitments.
+
+## Evaluation version
+
+The completed 45-question paired Groq comparison in the private evaluation folder measures the earlier evaluated implementation. This source version includes follow-up message routing, answer completeness checks, deterministic draft exposure reporting and lexical expansion of the text baseline. The 25 regression tests pass on this version. A later live comparison was interrupted by provider quotas, so the original results remain the completed benchmark and no new paired accuracy or token reduction is claimed.
 
 ## Known limitations
 The current development set overlaps the design examples. Date phrases, name matching, Hinglish and conflict detection use heuristics. The fallback SQL path depends on a model producing valid queries. Searches can miss paraphrases. An evidence window of 15,000 characters can omit long lists. Model-generated statements and SQL aggregates still need review. Database integrity and a mocked protocol test cannot establish cloud availability or answer quality.

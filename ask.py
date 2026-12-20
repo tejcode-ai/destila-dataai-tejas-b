@@ -145,11 +145,60 @@ def parse_chat_completion(out):
         return {'invalid_response':'Model returned invalid JSON'},usage.get('total_tokens',0)
     return parsed,usage.get('total_tokens',0)
 
+def source_notation(result,evidence):
+    """Restore exact identifiers and unambiguous numeric ranges from cited text."""
+    ids=set(re.findall(r'\b[A-Z]{2,}-[A-Z0-9]+(?:-[A-Z0-9]+)*\b',evidence))
+    for code in sorted(ids,key=len,reverse=True):
+        compact=code.replace('-','')
+        if sum(other.replace('-','')==compact for other in ids)==1:
+            result=re.sub(r'(?<![\w-])'+re.escape(compact)+r'(?![\w-])',code,result,flags=re.I)
+    ranges=re.findall(r'\b(\d{1,3})\s*[-–]\s*(\d{1,3})\s*(days?|weeks?|months?|hours?)\b',evidence,re.I)
+    for first,last,unit in set(ranges):
+        joined=first+last
+        pattern=r'\b'+joined+r'\s*'+re.escape(unit)+r'\b'
+        if not re.search(pattern,evidence,re.I) and sum(a+b==joined and u.lower()==unit.lower() for a,b,u in set(ranges))==1:
+            result=re.sub(pattern,f'{first} to {last} {unit}',result,flags=re.I)
+    return result
+
+def graph_completion_feedback(question,result,evidence):
+    """Check domain facts which are explicit in the retrieved evidence."""
+    q=question.lower()
+    text=result.lower()
+    missing=[]
+    risk=[body for body,_ in evidence.items if ' | exposed INR ' in body]
+    if 'material_risk' in evidence.calls and 'import' in q and len(risk)==1:
+        fields=risk[0].split(' | ')
+        supplier=re.split(r' (?:Import|Domestic) ',fields[3],maxsplit=1)[0] if len(fields)>3 else ''
+        if supplier and supplier.lower() not in text:
+            missing.append('include the supplier '+supplier+' from the risk record')
+    if 'approval status' in q:
+        for body,_ in evidence.items:
+            supplier=re.search(r'\bsupplier=([^·]+)',body)
+            if supplier and supplier[1].strip().lower() not in text:
+                missing.append('name the supplier '+supplier[1].strip())
+                break
+    if re.search(r'\bdamag\w*\b',q):
+        code=re.search(r'\bGRN-\d+\b',question,re.I)
+        if code:
+            for body,_ in evidence.items:
+                reason=re.search(re.escape(code[0])+r'[^\n]*?\bReason:\s*([^\.\n]+)',body,re.I)
+                if reason:
+                    cause=reason[1].strip()
+                    if cause.lower() not in text:
+                        missing.append('include the stated damage reason '+cause)
+                    break
+    if 'material_risk' in evidence.calls and re.search(r'\bblock\w*\b|\bholding up\b',q):
+        for body,_ in evidence.items:
+            lead=re.search(r'\blead time[^.\n]*?\b(\d+\s+(?:days?|weeks?|months?))\b',body,re.I)
+            if lead and lead[1].lower() not in text:
+                missing.append('include the supplier lead time '+lead[1])
+    return '; '.join(missing)
+
 def answer(q,db=None,baseline=False,offline=False):
     start=time.perf_counter()
     db=db or ready()
     e=Evidence(db)
-    if baseline: e.search(q,limit=10)
+    if baseline: e.search_text_baseline(q)
     else: e.route(q)
     if not baseline and db.execute("select 1 from sqlite_master where name='record_conflicts'").fetchone():
         disputes=list(db.execute('select table_name,original_src,src from record_conflicts'))
@@ -169,8 +218,21 @@ def answer(q,db=None,baseline=False,offline=False):
     if live:
         system=SYSTEM
         if not baseline:
-            system+="""
-If the initial evidence does not suffice, return ONE tool request instead of answering.
+            system+='\nIf the initial evidence does not suffice, return ONE tool request instead of answering.'
+        system+="""
+Before writing the final answer, check that it includes every relevant fact needed to make the decision.
+Use more than two sentences when necessary. For a supplier update, distinguish a promise or prerequisite
+from a later arrival; report the original update, its date and any explicit condition. For stock questions,
+compare the recorded quantity and usable stock with the physical arrival and inspection report; include
+the quantities, the unresolved discrepancy and the required verification. For production constraints,
+identify the material, exact PO, supplier, shortage or approval status, and the supplier's reason and
+timing, including any lead time, shipping qualification or payment prerequisite in the source.
+For quality failures, include the item, rejected quantity and stated defect or damage cause when provided.
+Use the exact source terminology for dates and IDs, and cite both the structured record and the message
+when they jointly support an answer. Do not turn a planned dispatch, port ETA or unposted receipt into a confirmed event.
+"""
+        if not baseline:
+            system+="""\
 {"tool":"schema"} to inspect the SQL schema before requesting a query.
 {"tool":"select","sql":"SELECT ..."} for SQLite graph traversal and aggregations.
 Include src (or group_concat(src,'|') as refs for aggregates), use evidence for deliveries.
@@ -183,6 +245,7 @@ days is approval to gate. Exclude missing/negative days. Avoid joining facts at 
                 system+=schema(db)
         error=''
         prioritize_from=None
+        checked_completion=False
         for turn in range(4):
             packed,visible=e.pack_numbered(prioritize_from=prioritize_from)
             messages=[dict(role='system',content=system),dict(role='user',content=q+'\nEvidence:\n'+packed+'\n'+error)]
@@ -202,6 +265,13 @@ days is approval to gate. Exclude missing/negative days. Avoid joining facts at 
                     continue
                 cited=list(dict.fromkeys(raw_citations))
                 result=item['answer']
+                if not baseline and cited:
+                    result=source_notation(result,'\n'.join(e.items[i-1][0] for i in cited))
+                    feedback=graph_completion_feedback(q,result,e)
+                    if feedback and not checked_completion and turn<3:
+                        checked_completion=True
+                        error='Revise your answer using the cited records: '+feedback+'.'
+                        continue
                 if cited or "don't know" in result.lower(): break
                 error='Return cite as a list of valid evidence numbers.'
                 continue
@@ -223,6 +293,8 @@ days is approval to gate. Exclude missing/negative days. Avoid joining facts at 
         else:
             result="I don't know. Model did not return a supported answer."
             cited=[]
+        if not baseline and e.calculated_answer:
+            result,cited=e.calculated_answer
     sources=list(dict.fromkeys(s for i in cited for s in e.items[i-1][1]))
     if live and not baseline and e.calls and e.calls[0]=='purchase_portfolio' and 1 in cited:
         ids=re.findall(r'PO-\d+',e.items[0][0])

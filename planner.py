@@ -31,6 +31,7 @@ class Evidence:
         self.items=[]
         self.calls=[]
         self.seen=set()
+        self.calculated_answer=None
 
     def add(self,body,src):
         if not body or body in self.seen: return
@@ -57,9 +58,38 @@ class Evidence:
             i=max(0,pos-220)
             self.add(body[i:i+950],src)
 
-    def mentions(self,code):
-        for src,body in self.query("""select c.src,c.body from edges e join corpus c on c.src=e.src
-            where e.object=? and e.relation='mentions' and c.kind='message'""",(code,)):
+    def search_text_baseline(self,q):
+        """BM25 over original passages, with one bounded lexical query expansion."""
+        identifiers=re.findall(r'\b(?:[A-Z]{2,}-[A-Z0-9-]+)\b',q,re.I)
+        if identifiers:
+            self.search(' '.join(identifiers),limit=10)
+        elif re.search(r'\b(meeting|announced|leave|supplier|email|chat)\b',q,re.I):
+            self.search(q,kind='message',limit=6)
+            self.search(q,limit=4)
+        else:
+            self.search(q,limit=10)
+        references=[]
+        for body,sources in self.items[:6]:
+            if not sources[0].startswith('tables/'):
+                continue
+            for code in re.findall(r'\b\w+_(?:id|code)=([A-Z][A-Z0-9-]+)\b',body):
+                if code.lower() not in q.lower() and code not in references:
+                    references.append(code)
+        for code in references[:8]:
+            self.search(code,kind='row',limit=2)
+
+    def mentions(self,code,question=''):
+        rows=list(self.query("""select c.src,c.body from edges e join corpus c on c.src=e.src
+            where e.object=? and e.relation='mentions' and c.kind='message'""",(code,)))
+        pattern=None
+        if re.search(r'\bdispatch\b',question):
+            pattern=r'\b(dispatch\w*|send\w*|bhej\w*|ship\w*|pack\w*|release\w*)\b'
+        elif re.search(r'\bdamag\w*\b|rejection reason',question):
+            pattern=r'\b(damag\w*|reason|transit)\b'
+        if pattern:
+            relevant=[row for row in rows if re.search(pattern,row[1],re.I)]
+            rows=relevant or rows
+        for src,body in rows:
             self.add(body,src)
 
     def lookup(self,code):
@@ -217,15 +247,31 @@ class Evidence:
                 entry[2].extend([r['refs'],st['src'] if st else f'tables/inventory_snapshots.csv ({TODAY} {key}, absent)',po['src'] if po else 'tables/purchase_order_lines.csv (no open match)'])
                 if free: entry[2].append(free['src'])
         best=max((v[0] for k,v in groups.items() if 'no open PO' not in k),default=0)
+        ranked=[]
         for info,(amount,dates,refs) in sorted(groups.items(),key=lambda item:-item[1][0]):
             if draft and (('no open PO' in info and best>0) or amount<best-.001): continue
             self.add(f"{info} | exposed INR {amount:,.2f} | builds {', '.join(sorted(set(dates)))}",'|'.join(refs))
+            ranked.append((info,amount,len(self.items)))
             if match:=re.search(r'PO-\d+',info):
                 self.mentions(match[0])
                 if 'stock' in q and not self.query('select 1 from deliveries where po_id=?',(match[0],)).fetchone():
                     self.add('No receipt or GRN posted for '+match[0], 'tables/receipts.csv (join via '+match[0]+')')
                 for row in self.query('select evidence from conflicts where po_id=?',(match[0],)):
                     self.add('Conflict: stores reports delivery and ERP has zero received. Confirm GRN.',row[0])
+
+        if draft and 'value' in q and ranked:
+            highest=max(amount for _,amount,_ in ranked)
+            winners=[(info,number) for info,amount,number in ranked if amount==highest]
+            summary='Highest estimated material exposure: '+('; '.join(info for info,_ in winners))
+            summary+=f'. Exposure: INR {highest:,.2f}, assuming no transfer of unallocated stock.'
+            cites=[number for _,number in winners]
+            for number,(body,_) in enumerate(self.items,1):
+                status=re.search(r'\b(?:the )?\w+ draft plan[^.\n]*?\b(?:not accepted|rejected)\b',body,re.I)
+                if status:
+                    summary+=' '+status[0].strip().capitalize()+'.'
+                    cites.append(number)
+                    break
+            self.calculated_answer=(summary,cites)
 
     def summary(self,q):
         """Supported aggregate intents, kept separate from model-authored queries."""
@@ -290,12 +336,12 @@ class Evidence:
             self.search(q,'message',1)
             self.items.insert(0,("I don't know. No supplier production capacity is recorded in the ERP schema.",['tables/vendors.csv:1']))
         elif ids:
-            message_intent=bool(re.search(r'\b(dispatch|shipment|eta|etd|chat|supplier mention|delayed|delay|holding up)\b',q))
+            message_intent=bool(re.search(r'\b(dispatch|shipment|eta|etd|chat|supplier mention|delayed|delay|holding up|damaged|rejection reason)\b',q))
             for code in ids[:6]:
                 if message_intent:
                     before=len(self.items)
                     self.calls.append('trace_messages')
-                    self.mentions(code)
+                    self.mentions(code,q)
                     if len(self.items)>before: continue
                 self.lookup(code)
         elif not so and self.summary(q): pass
